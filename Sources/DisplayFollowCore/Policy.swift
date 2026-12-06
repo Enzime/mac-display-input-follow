@@ -14,12 +14,13 @@ public enum Policy {
     ///   - isAway: whether the watcher has already turned this monitor off.
     ///   - activeDisplays: number of active displays right now.
     ///   - needsOtherDisplay: whether going away removes this display (disable/mirror) rather than only running hooks.
+    ///   - allowNoDisplays: whether this display may be turned off even if it is the last one on (`allowNoDisplays`).
     public static func decide(input: Int?, macInput: Int, isAway: Bool, activeDisplays: Int,
-                              needsOtherDisplay: Bool = true) -> Decision {
+                              needsOtherDisplay: Bool = true, allowNoDisplays: Bool = false) -> Decision {
         guard let input else { return .none }
         if input != macInput {
-            // Never turn off or mirror away the last active display (e.g. laptop lid closed).
-            let allowed = !needsOtherDisplay || activeDisplays > 1
+            // Never turn off or mirror away the last active display (e.g. laptop lid closed), unless asked to.
+            let allowed = !needsOtherDisplay || activeDisplays > 1 || allowNoDisplays
             return !isAway && allowed ? .away(input: input) : .none
         }
         return isAway ? .back(input: input) : .none

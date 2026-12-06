@@ -29,6 +29,16 @@ check(Policy.decide(input: 17, macInput: 17, isAway: false, activeDisplays: 2) =
 check(Policy.decide(input: nil, macInput: 17, isAway: true, activeDisplays: 1) == .none, "no reading")
 check(Policy.decide(input: 15, macInput: 17, isAway: false, activeDisplays: 1, needsOtherDisplay: false) == .away(input: 15),
       "hooks-only works with one display")
+check(Policy.decide(input: 15, macInput: 17, isAway: false, activeDisplays: 1, allowNoDisplays: true) == .away(input: 15),
+      "allowNoDisplays turns off the last display")
+check(Policy.decide(input: 15, macInput: 17, isAway: false, activeDisplays: 0, allowNoDisplays: true) == .away(input: 15),
+      "allowNoDisplays with no display counted on")
+check(Policy.decide(input: 15, macInput: 17, isAway: true, activeDisplays: 0, allowNoDisplays: true) == .none,
+      "allowNoDisplays: already away")
+check(Policy.decide(input: 17, macInput: 17, isAway: true, activeDisplays: 0, allowNoDisplays: true) == .back(input: 17),
+      "allowNoDisplays: back with no display on")
+check(Policy.decide(input: nil, macInput: 17, isAway: false, activeDisplays: 1, allowNoDisplays: true) == .none,
+      "allowNoDisplays: no reading")
 
 // DDC loss
 let t0 = Date(timeIntervalSince1970: 1000)
@@ -72,8 +82,10 @@ check(config.monitor(vendor: 13929, model: 19911, serial: 16843009) != nil, "fin
 check(config.monitor(vendor: 13929, model: 19911, serial: 1) == nil, "serial must match")
 check((try? Config.decode(config.encoded())) == config, "config round-trips")
 let defaults = try? Config.decode(Data(#"{"monitors":[]}"#.utf8))
-check(defaults?.interval == 1 && defaults?.confirmReads == 2 && defaults?.wakeGrace == 5 && defaults?.ddcLossTimeout == 30,
-      "defaults for missing keys")
+check(defaults?.interval == 1 && defaults?.confirmReads == 2 && defaults?.wakeGrace == 5 && defaults?.ddcLossTimeout == 30
+      && defaults?.allowNoDisplays == false, "defaults for missing keys")
+let allowNone = try? Config.decode(Data(#"{"allowNoDisplays":true,"monitors":[]}"#.utf8))
+check(allowNone?.allowNoDisplays == true && allowNone.flatMap { try? Config.decode($0.encoded()) } == allowNone, "decodes allowNoDisplays")
 
 // Actions and hooks
 let withHooks = try? Config.decode(Data(#"{"monitors":[{"name":"M","vendor":1,"model":2,"serial":3,"macInput":17,"action":"mirror","onAway":"echo away"}]}"#.utf8))

@@ -54,6 +54,17 @@ public final class Watcher {
     var ports: [String: PortState] = [:]
     /// Ports with a display change running (in a child process); they are left alone until it finishes.
     var inFlight: Set<String> = []
+    /// `allowNoDisplays` as it applies this tick: on in the config, the lid not closed (macOS may put a closed laptop
+    /// with no display on to sleep) and not undone by another app (`noneLeftUndone`). Read by `tick`.
+    var allowsNoDisplays = false
+    /// When this run last turned off the last display that was on, until a display is seen on again.
+    var noneLeftAt: Date?
+    /// A display this tool turned off was turned back on by another app within `noneLeftWindow` of the last display
+    /// going off (seen with BetterDisplay's "Auto-connect all displays when no connected displays left", on by
+    /// default): the last display is then kept on, as without `allowNoDisplays`, until the config changes, so the
+    /// two don't take turns turning displays off and on.
+    var noneLeftUndone = false
+    static let noneLeftWindow: TimeInterval = 60
 
     /// Whether the watcher is following the monitors or paused because the Mac or its displays sleep
     /// (DDC polling then could keep a monitor awake).
@@ -97,6 +108,8 @@ public final class Watcher {
         do {
             if let loaded = try ConfigStore.load(configURL) {
                 config = loaded
+                // Saving the config (say, after changing the BetterDisplay setting that undid it) re-arms `allowNoDisplays`.
+                noneLeftUndone = false
                 log("loaded config: \(config.monitors.map { "\($0.name) (mac input \($0.macInput))" }.joined(separator: ", "))")
             } else {
                 config = Config()
@@ -200,6 +213,7 @@ public final class Watcher {
         if sleeping { log("resuming in \(Int(config.wakeGrace))s (\(reason))") }
         activity = .running
         asleepReads = 0
+        noneLeftAt = nil
     }
 
     /// Pauses while every display is asleep (two reads in a row, so a display change can't trip it)
@@ -239,6 +253,12 @@ public final class Watcher {
             resume("displays awake")
             return true
         case .running:
+            // With every followed display off there may be no display of the Mac on at all, so none whose sleep should
+            // pause the watcher (macOS may report a stand-in display asleep), and a monitor switching back has to be seen.
+            if allowsNoDisplays, !ports.isEmpty, ports.values.allSatisfy({ $0.away == .off }) {
+                asleepReads = 0
+                return true
+            }
             asleepReads = system.displayState() == .awake ? 0 : asleepReads + 1
             guard asleepReads >= 2, let fresh = freshState() else { return true }
             switch fresh {
@@ -288,6 +308,7 @@ public final class Watcher {
 
     func tick() {
         reloadConfigIfChanged()
+        allowsNoDisplays = config.allowNoDisplays && !noneLeftUndone && system.lidClosed() != true
         guard followDisplaySleep() else { return }
         guard system.now >= resumeAt else { return }
         defer { saveState() }
@@ -333,6 +354,7 @@ public final class Watcher {
         let name = "\(state.identity?.name ?? "display") [\(port)]"
 
         // Observed on: whatever we thought, it is on now (our restore worked, or it was turned on elsewhere).
+        let turnedOnElsewhere = online && state.away == .off && state.restore == nil
         if online, state.away == .off {
             state.away = nil
             state.restore = nil
@@ -356,6 +378,18 @@ public final class Watcher {
         if input != nil { state.lastReply = now }
         if silent, input == nil, now >= state.nextSilentRead { state.nextSilentRead = now.addingTimeInterval(silentReadInterval) }
 
+        if turnedOnElsewhere, let since = noneLeftAt {
+            noneLeftAt = nil
+            if allowsNoDisplays, input != monitor.macInput, now.timeIntervalSince(since) < Self.noneLeftWindow {
+                noneLeftUndone = true
+                allowsNoDisplays = false
+                log("\(name): display \(snap.displayID!) was turned back on \(Int(now.timeIntervalSince(since)))s after the last display "
+                    + "went off, while its monitor shows another input: another app turns displays on when none is left "
+                    + "(BetterDisplay's \"Auto-connect all displays when no connected displays left\"? turn it off). "
+                    + "Keeping the last display on until the config changes")
+            }
+        }
+
         // Off: decide whether it has to come back on. A display found off that this run did not turn off
         // (state lost, a restart in the middle of a change, a change reported as failed that happened anyway)
         // is followed like one it did.
@@ -369,7 +403,7 @@ public final class Watcher {
             else if state.restoreAfterWake { reason = "turning back on after wake" }
             else if Policy.ddcLost(lastReply: state.lastReply, now: now, timeout: config.ddcLossTimeout) {
                 reason = "silent over DDC for \(Int(config.ddcLossTimeout))s"
-            } else if nothingOnScreen() { reason = "no other display is on" }
+            } else if !allowsNoDisplays, nothingOnScreen() { reason = "no other display is on" }
             else { reason = nil }
             if let reason {
                 restoreDisplay(&state, port: port, reason: reason)
@@ -389,7 +423,8 @@ public final class Watcher {
 
         if let next = state.nextChange, now < next { return }
         var decision = Policy.decide(input: input, macInput: monitor.macInput, isAway: state.isAway,
-                                     activeDisplays: active, needsOtherDisplay: monitor.action != .none)
+                                     activeDisplays: active, needsOtherDisplay: monitor.action != .none,
+                                     allowNoDisplays: allowsNoDisplays && monitor.action == .disable)
         if case .away(let other) = decision, Policy.settling(until: state.settleUntil, now: now) {
             if !state.settleLogged {
                 state.settleLogged = true
@@ -405,7 +440,9 @@ public final class Watcher {
             switch monitor.action {
             case .disable:
                 guard let id = snap.displayID else { return }
-                log("\(label) -> disabling display \(id)")
+                let last = active <= 1
+                log("\(label) -> disabling display \(id)\(last ? ", the last display on (allowNoDisplays)" : "")")
+                if last, !dryRun { noneLeftAt = now }
                 // Recorded first, so a crash or a change reported as failed can't leave it off unrecorded.
                 state.away = .off
                 ports[port] = state
@@ -477,6 +514,7 @@ public final class Watcher {
         state.restoreAfterWake = false
         state.settleUntil = system.now.addingTimeInterval(Policy.settleAfterTurningOn)
         state.settleLogged = false
+        noneLeftAt = nil
     }
 
     /// Starts a turn-off, mirror or unmirror; `finish` adjusts the port's state when it completes. A failure
@@ -533,9 +571,13 @@ public final class Watcher {
     }
 }
 
+/// Also gets every message logged: the offline checks look at what the watcher logged through it.
+var logTap: ((String) -> Void)?
+
 public func log(_ message: String) {
     let stamp = ISO8601DateFormatter.string(from: Date(), timeZone: .current,
                                             formatOptions: [.withFullDate, .withTime, .withColonSeparatorInTime, .withSpaceBetweenDateAndTime])
     print("\(stamp) \(message)")
     fflush(stdout)
+    logTap?(message)
 }

@@ -59,12 +59,15 @@ public struct Config: Codable, Equatable {
     public var wakeGrace: Double = 5
     /// Seconds without a DDC reply after which a monitor that was turned off is turned back on (0 = never).
     public var ddcLossTimeout: Double = 30
+    /// Turn off the last display that is on too (`disable` monitors only, lid open), leaving the Mac with no display
+    /// at all, e.g. when the built-in display is kept off (BetterDisplay) and every monitor shows another computer.
+    public var allowNoDisplays: Bool = false
     public var monitors: [MonitorConfig] = []
 
     public init(interval: Double = 1, confirmReads: Int = 2, wakeGrace: Double = 5, ddcLossTimeout: Double = 30,
-                monitors: [MonitorConfig] = []) {
+                allowNoDisplays: Bool = false, monitors: [MonitorConfig] = []) {
         self.interval = interval; self.confirmReads = confirmReads; self.wakeGrace = wakeGrace
-        self.ddcLossTimeout = ddcLossTimeout; self.monitors = monitors
+        self.ddcLossTimeout = ddcLossTimeout; self.allowNoDisplays = allowNoDisplays; self.monitors = monitors
     }
 
     public init(from decoder: Decoder) throws {
@@ -73,6 +76,7 @@ public struct Config: Codable, Equatable {
         confirmReads = try c.decodeIfPresent(Int.self, forKey: .confirmReads) ?? 2
         wakeGrace = try c.decodeIfPresent(Double.self, forKey: .wakeGrace) ?? 5
         ddcLossTimeout = try c.decodeIfPresent(Double.self, forKey: .ddcLossTimeout) ?? 30
+        allowNoDisplays = try c.decodeIfPresent(Bool.self, forKey: .allowNoDisplays) ?? false
         monitors = try c.decodeIfPresent([MonitorConfig].self, forKey: .monitors) ?? []
     }
 

@@ -54,6 +54,7 @@ To cut a release, set the version in `Sources/DisplayFollowCore/Version.swift`, 
 
 ```json
 {
+  "allowNoDisplays" : false,
   "confirmReads" : 2,
   "ddcLossTimeout" : 30,
   "interval" : 1,
@@ -74,6 +75,7 @@ To cut a release, set the version in `Sources/DisplayFollowCore/Version.swift`, 
 - `confirmReads`: how many reads in a row must agree before acting, so one bad reading can't turn a monitor off. With the defaults, a switch takes effect in about 2 seconds.
 - `wakeGrace`: seconds to wait after the Mac or its displays wake before acting. Polling pauses while the Mac or its displays sleep, so DDC traffic can't keep a monitor awake. Dark wakes (the short maintenance wakes macOS does with the screens off) count as asleep. Displays turned off are turned back on once `wakeGrace` is over, and turned off again if the monitor still shows another input once the 15-second settle window after turning on has passed (see Caveats).
 - `ddcLossTimeout`: seconds without a DDC reply after which a monitor that was turned off is turned back on (for example, when it was powered off). `0` disables this.
+- `allowNoDisplays` (default `false`): also turn off the last display that is on, leaving the Mac with no display at all while every monitor shows another computer. Meant for a laptop whose built-in display is kept off while monitors are connected (for example by BetterDisplay's "Disconnect built-in display when an external display is connected"), where otherwise one monitor stays on showing the other computer. It applies to `disable` monitors, and only while the lid is open: with the lid closed the last display stays on, because macOS may put a closed laptop with no display on to sleep. Read [With no display on](#with-no-display-on) before turning it on.
 - `macInput`: the input value the monitor reports while showing this Mac. Run `setup` again if you move the Mac to another port; it keeps the monitor's `action` and hooks.
 - `action`: what to do while the monitor shows another input.
   - `disable` (default): turn the display off in software; windows move to the remaining displays.
@@ -92,12 +94,20 @@ Every second the watcher compares what it sees with what should be. A display th
 - its monitor shows the Mac's input;
 - the Mac or its displays wake (once `wakeGrace` is over), in case the other source went away during sleep: a display turned off sends no signal, so a monitor left on an empty input would never find its way back;
 - the monitor stops answering over DDC for `ddcLossTimeout` seconds;
-- nothing else is on screen (for example, the lid is closed);
+- nothing else is on screen (for example, the lid is closed), unless `allowNoDisplays` applies;
 - its monitor is removed from the config, or disappears (unplugged, or its link dropping out in standby).
 
 This doesn't depend on how the display got there: a display found off on a port the watcher knows is followed the same way, even after a crash or when macOS reported a change as failed that happened anyway. If macOS refuses to turn a display on, the watcher retries, quickly at first and then once a minute, until it works; it never gives up.
 
 When the watcher stops (`make stop`, `make uninstall`, logout, Ctrl-C) or you run `display-follow restore`, it turns back on every display it turned off. Displays that can't be turned on stay in the state file for the next run.
+
+### With no display on
+
+With `allowNoDisplays`, once every monitor shows another computer the Mac has nothing on screen. macOS accepts this (BetterDisplay does the same when you disconnect every display) and may list a generic stand-in display in the meantime. The watcher keeps reading the monitors, also while macOS reports its displays asleep, so a monitor switched back to the Mac gets its display back within about 2 seconds, as usual.
+
+- **BetterDisplay:** its "Auto-connect all displays when no connected displays left" (on by default) turns every display back on as soon as none is left. Turn it off (Settings > Displays > Overview > Display Connections > Connection Management Settings…), or turn on "Allow disconnecting all connected displays" there, which turns it off too. If another app turns a display back on within a minute of the last one going off while its monitor still shows another input, `display-follow` logs it once and keeps the last display on, as without the option, until the config file changes, so the two don't take turns. "Disconnect built-in display when an external display is connected" can stay on: displays `display-follow` turned off don't count as connected for it.
+- **Sleep:** if the Mac goes to sleep, switching a monitor back doesn't wake it; press a key or open the lid. After a wake every display turned off comes back on, and those whose monitor still shows another input go off again once they have settled.
+- **Getting a screen back:** switch a monitor to the Mac's input. If that doesn't bring its display back (say, the watcher isn't running), unplug and replug the monitor's cable, or log out and back in: display changes only last for the login session, and logging out stops the watcher, which turns every display back on. A keyboard shortcut set up in BetterDisplay to connect all displays works without seeing the screen too.
 
 ## Commands
 
@@ -115,7 +125,7 @@ When the watcher stops (`make stop`, `make uninstall`, logout, Ctrl-C) or you ru
 
 ## Caveats
 
-- A display is never turned off or mirrored away if it is the only active one (for example, with the laptop lid closed). Hooks still run.
+- A display is never turned off or mirrored away if it is the only active one (for example, with the laptop lid closed), unless `allowNoDisplays` applies. Hooks still run.
 - Uses private Apple APIs: `CGSConfigureDisplayEnabled` to turn the display on and off, `IOAVServiceReadI2C`/`IOAVServiceWriteI2C` for DDC, and `CoreDisplay_DisplayCreateInfoDictionary` to match monitors to displays. Mirroring uses the public `CGConfigureDisplayMirrorOfDisplay`. A macOS update could break them. They are looked up at runtime: if one is gone, the watcher logs which and exits (without being restarted), and displays stay as they are.
 - Monitors are told apart by their EDID vendor, model and serial number. Identical monitors that report the same serial (many use a placeholder) share one config entry, so they must be connected to the same input number.
 - Each monitor's DDC service is matched to its display through the Apple Silicon port name (`dispextN`) in the IORegistry, which appears in both the DDC service's path and the display's `IODisplayLocation`.

@@ -26,6 +26,8 @@ public protocol System: AnyObject {
     func freshDisplayState() -> Displays.State?
     /// The kernel's graphics capability: false while asleep or in a dark wake, nil if unreadable.
     func hasGraphics() -> Bool?
+    /// Whether the lid is closed; nil if there is no lid or it can't be read.
+    func lidClosed() -> Bool?
     /// Display changes complete later, on the main queue, with whether they reported success.
     func setEnabled(_ id: CGDirectDisplayID, _ enabled: Bool, completion: @escaping (Bool) -> Void)
     func setMirror(_ id: CGDirectDisplayID, of target: CGDirectDisplayID?, completion: @escaping (Bool) -> Void)
@@ -73,6 +75,7 @@ public final class RealSystem: System {
     }
 
     public func hasGraphics() -> Bool? { Power.hasGraphics() }
+    public func lidClosed() -> Bool? { Power.lidClosed() }
     /// How long a display change may take before its child process is killed and it counts as failed.
     static let changeTimeout: TimeInterval = 15
 

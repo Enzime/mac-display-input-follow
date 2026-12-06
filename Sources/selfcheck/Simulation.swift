@@ -15,6 +15,15 @@ final class FakeSystem: System {
     var now = Date(timeIntervalSince1970: 1_000_000)
     var monitors: [String: Monitor] = [:]
     var builtinActive = true
+    /// Lid closed; nil for a Mac without a lid.
+    var lid: Bool? = false
+    /// macOS's stand-in display: with nothing else on, a generic display that counts as active.
+    var standIn = false
+    /// Emulates BetterDisplay reacting to each display change: "Disconnect built-in display when an external display
+    /// is connected" (displays another app turned off don't count as connected, as seen at the desk) and, with
+    /// `connectAllOnNoneLeft`, "Auto-connect all displays when no connected displays left".
+    var betterDisplay = false
+    var connectAllOnNoneLeft = false
     var graphics: Bool? = true
     var local: Displays.State = .awake
     var fresh: Displays.State? = .awake
@@ -28,6 +37,8 @@ final class FakeSystem: System {
     var stateAtLastDisable: RuntimeState?
 
     static let msi = MonitorIdentity(name: "MSI", vendor: 1, model: 2, serial: 3)
+    static let dellA = MonitorIdentity(name: "Dell A", vendor: 4268, model: 16858, serial: 1)
+    static let dellB = MonitorIdentity(name: "Dell B", vendor: 4268, model: 16859, serial: 2)
 
     init(monitors: [String: Monitor] = ["dispext1": Monitor(identity: msi, displayID: 3)]) {
         self.monitors = monitors
@@ -43,10 +54,13 @@ final class FakeSystem: System {
         reads += 1
         return monitors[port].flatMap { $0.connected ? $0.input : nil }
     }
-    func activeDisplayCount() -> Int { (builtinActive ? 1 : 0) + monitors.values.filter { $0.connected && $0.online }.count }
+    /// Displays of the Mac that are on, not counting the stand-in.
+    var realActive: Int { (builtinActive ? 1 : 0) + monitors.values.filter { $0.connected && $0.online }.count }
+    func activeDisplayCount() -> Int { standIn && realActive == 0 ? 1 : realActive }
     func displayState() -> Displays.State { local }
     func freshDisplayState() -> Displays.State? { fresh }
     func hasGraphics() -> Bool? { graphics }
+    func lidClosed() -> Bool? { lid }
 
     /// Completions of display changes, delivered after the tick that started them (like a child process).
     var pending: [() -> Void] = []
@@ -65,7 +79,25 @@ final class FakeSystem: System {
         else if !enabled, failDisables > 0 { failDisables -= 1; ok = false }
         else if let key = monitors.first(where: { $0.value.displayID == id })?.key { monitors[key]?.online = enabled; ok = true }
         else { ok = false }
+        if ok { changed() }
         pending.append { completion(ok) }
+    }
+
+    /// One display change completed: what BetterDisplay then sees and does.
+    func changed() {
+        guard betterDisplay else { return }
+        builtinRule()
+        guard connectAllOnNoneLeft, realActive == 0 else { return }
+        actions.append("bd: all on")
+        for key in monitors.keys where monitors[key]?.connected == true { monitors[key]?.online = true }
+        if lid != true { builtinActive = true }
+        builtinRule()
+    }
+
+    func builtinRule() {
+        guard builtinActive, monitors.values.contains(where: { $0.connected && $0.online }) else { return }
+        builtinActive = false
+        actions.append("bd: built-in off")
     }
 
     func setMirror(_ id: CGDirectDisplayID, of target: CGDirectDisplayID?, completion: @escaping (Bool) -> Void) {
@@ -89,6 +121,9 @@ final class FakeSystem: System {
         get { monitors["dispext1"]! }
         set { monitors["dispext1"] = newValue }
     }
+
+    func setInput(_ port: String, _ input: Int?) { monitors[port]?.input = input }
+    func online(_ port: String) -> Bool { monitors[port]?.online == true }
 }
 
 /// A watcher on a fake machine with one monitor whose Mac input is 17.
@@ -100,6 +135,38 @@ func simulation(action: AwayAction = .disable, hooks: Bool = false) -> (Watcher,
     var config = Config()
     config.monitors = [monitor]
     return (Watcher(system: fake, config: config), fake)
+}
+
+/// The desk: two monitors shared with another computer on input 15, and the built-in display kept off by BetterDisplay's
+/// "Disconnect built-in display when an external display is connected" (emulated). Dell A (dispext0, display 3)
+/// shows the Mac on input 17, Dell B (dispext1, display 2) on input 18.
+func desk(allowNoDisplays: Bool = true, connectAllOnNoneLeft: Bool = false) -> (Watcher, FakeSystem) {
+    let fake = FakeSystem(monitors: ["dispext0": FakeSystem.Monitor(identity: FakeSystem.dellA, displayID: 3),
+                                     "dispext1": FakeSystem.Monitor(identity: FakeSystem.dellB, displayID: 2, input: 18)])
+    fake.builtinActive = false
+    fake.betterDisplay = true
+    fake.connectAllOnNoneLeft = connectAllOnNoneLeft
+    let config = Config(allowNoDisplays: allowNoDisplays,
+                        monitors: [MonitorConfig(FakeSystem.dellA, macInput: 17), MonitorConfig(FakeSystem.dellB, macInput: 18)])
+    return (Watcher(system: fake, config: config), fake)
+}
+
+/// Both monitors switch to the other computer, one after the other.
+func bothAway(_ w: Watcher, _ fake: FakeSystem) {
+    fake.setInput("dispext0", 15)
+    run(w, fake, seconds: 3)
+    fake.setInput("dispext1", 15)
+    run(w, fake, seconds: 3)
+}
+
+/// What the Mac reports with nothing on: no display at all, or macOS's stand-in display.
+func nothingOn(_ fake: FakeSystem) {
+    if !fake.standIn { fake.local = .none; fake.fresh = Displays.State.none }
+}
+
+func somethingOn(_ fake: FakeSystem) {
+    fake.local = .awake
+    fake.fresh = .awake
 }
 
 /// Advances the clock a second at a time, ticking the watcher each second.
@@ -360,5 +427,125 @@ func simulationChecks() {
         let state = RuntimeState(off: ["dispext1": 3, "dispext2": 4])
         let left = StateStore.restore(state, enable: { $0 == 4 }, unmirror: { _ in true })
         check(left.off == ["dispext1": 3], "restore keeps what could not be turned on")
+    }
+    noDisplaysChecks()
+}
+
+/// `allowNoDisplays` on the desk from `desk()`.
+func noDisplaysChecks() {
+    do {  // option off: as before, the last monitor stays on
+        let (w, fake) = desk(allowNoDisplays: false)
+        bothAway(w, fake)
+        run(w, fake, seconds: 10)
+        check(fake.actions == ["off 3"] && fake.online("dispext1"), "none: option off keeps the last display on (\(fake.actions))")
+    }
+    for standIn in [false, true] {  // both away: no display; one back; both back
+        let (w, fake) = desk()
+        fake.standIn = standIn
+        bothAway(w, fake)
+        nothingOn(fake)
+        check(fake.actions == ["off 3", "off 2"] && fake.realActive == 0,
+              "none: both away leaves no display on (stand-in \(standIn), \(fake.actions))")
+        check(fake.state.off == ["dispext0": 3, "dispext1": 2], "none: both recorded off (stand-in \(standIn))")
+        run(w, fake, seconds: 120)
+        check(fake.actions == ["off 3", "off 2"], "none: nothing turns a display on while both show another input (stand-in \(standIn), \(fake.actions))")
+        fake.setInput("dispext1", 18)
+        run(w, fake, seconds: 3)
+        somethingOn(fake)
+        check(fake.actions == ["off 3", "off 2", "on 2"] && fake.online("dispext1") && !fake.online("dispext0") && !fake.builtinActive,
+              "none: one back turns only its display on (stand-in \(standIn), \(fake.actions))")
+        run(w, fake, seconds: 30)
+        fake.setInput("dispext0", 17)
+        run(w, fake, seconds: 3)
+        check(fake.actions == ["off 3", "off 2", "on 2", "on 3"] && fake.realActive == 2 && fake.state.isEmpty,
+              "none: both back (stand-in \(standIn), \(fake.actions))")
+    }
+    do {  // no display on: a restarted watcher leaves both off and still turns them on when back
+        let (w, fake) = desk()
+        bothAway(w, fake)
+        nothingOn(fake)
+        let restarted = Watcher(system: fake, config: w.config)
+        run(restarted, fake, seconds: 60)
+        check(fake.actions == ["off 3", "off 2"], "none: a restarted watcher leaves both off (\(fake.actions))")
+        fake.setInput("dispext0", 17)
+        run(restarted, fake, seconds: 3)
+        check(fake.actions == ["off 3", "off 2", "on 3"] && fake.online("dispext0"), "none: back after a restart (\(fake.actions))")
+    }
+    do {  // no display on: stop turns both on; the next watcher turns them off again
+        let (w, fake) = desk()
+        bothAway(w, fake)
+        fake.state = StateStore.restore(fake.state, enable: { id in
+            var ok = false
+            fake.setEnabled(id, true) { ok = $0 }
+            fake.flush()
+            return ok
+        }, unmirror: { _ in true })
+        check(fake.realActive == 2 && fake.state.isEmpty, "none: stop turns both displays on")
+        let next = Watcher(system: fake, config: w.config)
+        run(next, fake, seconds: 3)
+        check(fake.actions == ["off 3", "off 2", "on 3", "on 2", "off 3", "off 2"] && fake.realActive == 0,
+              "none: the next watcher turns both off again (\(fake.actions))")
+    }
+    do {  // no display on through a sleep: both on after the wake, off again once still away after the settle
+        let (w, fake) = desk()
+        bothAway(w, fake)
+        w.pause("will sleep")
+        fake.graphics = false
+        run(w, fake, seconds: 120)
+        fake.graphics = true
+        run(w, fake, seconds: 7)
+        check(fake.actions == ["off 3", "off 2", "on 3", "on 2"] && fake.realActive == 2, "none: a wake turns both on (\(fake.actions))")
+        run(w, fake, seconds: 40)
+        check(fake.actions == ["off 3", "off 2", "on 3", "on 2", "off 3", "off 2"] && fake.realActive == 0,
+              "none: still away after the wake settle: no display on again (\(fake.actions))")
+        fake.setInput("dispext1", 18)
+        run(w, fake, seconds: 3)
+        check(fake.online("dispext1"), "none: back after the wake")
+    }
+    do {  // macOS's stand-in display read asleep: the watcher keeps going, so a monitor switching back is seen
+        let (w, fake) = desk()
+        fake.standIn = true
+        bothAway(w, fake)
+        fake.local = .asleep
+        fake.fresh = .asleep
+        run(w, fake, seconds: 30)
+        check(!w.sleeping, "none: no display on does not pause for display sleep")
+        fake.setInput("dispext0", 17)
+        run(w, fake, seconds: 3)
+        check(fake.online("dispext0"), "none: monitor back while the stand-in display reads asleep")
+    }
+    do {  // lid closed: the last display stays on; closed with none on: one comes back
+        let (w, fake) = desk()
+        fake.lid = true
+        bothAway(w, fake)
+        run(w, fake, seconds: 10)
+        check(fake.actions == ["off 3"] && fake.online("dispext1"), "none: lid closed keeps the last display on (\(fake.actions))")
+        let (w2, fake2) = desk()
+        bothAway(w2, fake2)
+        fake2.lid = true
+        nothingOn(fake2)
+        run(w2, fake2, seconds: 30)
+        check(fake2.actions == ["off 3", "off 2", "on 3"] && fake2.realActive == 1,
+              "none: lid closed with no display on turns one back on (\(fake2.actions))")
+    }
+    do {  // BetterDisplay's "Auto-connect all displays when no connected displays left" undoes it: logged once, no fight
+        var lines: [String] = []
+        logTap = { lines.append($0) }
+        defer { logTap = nil }
+        let (w, fake) = desk(connectAllOnNoneLeft: true)
+        bothAway(w, fake)
+        run(w, fake, seconds: 120)
+        check(fake.actions == ["off 3", "off 2", "bd: all on", "bd: built-in off", "off 3"] && fake.online("dispext1"),
+              "none: turned back on by another app: one round, then the last display stays on (\(fake.actions))")
+        check(fake.state.off == ["dispext0": 3], "none: only the first display recorded off (\(fake.state.off))")
+        let undone = lines.filter { $0.contains("another app turns displays on when none is left") }
+        check(undone.count == 1 && undone[0].contains("Auto-connect all displays when no connected displays left"),
+              "none: undo logged once, naming BetterDisplay's setting (\(undone))")
+        fake.setInput("dispext0", 17)
+        run(w, fake, seconds: 20)
+        fake.setInput("dispext0", 15)
+        run(w, fake, seconds: 20)
+        check(fake.actions.suffix(2) == ["on 3", "off 2"] && fake.online("dispext0"),
+              "none: after an undo, the monitors are followed as without the option (\(fake.actions))")
     }
 }

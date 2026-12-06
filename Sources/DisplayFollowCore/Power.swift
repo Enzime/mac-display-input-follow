@@ -17,4 +17,13 @@ public enum Power {
             .takeRetainedValue() as? NSNumber else { return nil }
         return value.intValue & graphicsCapability != 0
     }
+
+    /// Whether the laptop lid is closed (`AppleClamshellState`); nil on a Mac without a lid or if it can't be read.
+    public static func lidClosed() -> Bool? {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return nil }
+        defer { IOObjectRelease(root) }
+        return IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? Bool
+    }
 }
